@@ -230,6 +230,7 @@ static int download_file(FILE *control, int data, const Url *url)
     }
     if (n < 0) // Negativo indica erro; zero indica fim do fluxo de dados.
         goto finish;
+    shutdown(data, SHUT_WR); // Envia FIN nos dados antes de esperar pela confirmação FTP.
     error = "confirmacao da transferencia";
     code = read_reply(control, reply); // O sucesso final chega pela ligação de controlo.
     if (code == 226 || code == 250)

@@ -24,7 +24,7 @@ Servidor publico indicado para teste:
 No Windows, abre o Ubuntu/WSL na pasta do projeto e usa os mesmos comandos.
 O NetLab so esta acessivel na rede do laboratorio, com a experiencia 6 configurada.
 
-## Como explicar o codigo
+## Explicação do código
 
 O `main` segue quatro etapas: ligar, autenticar, preparar os dados e descarregar.
 
