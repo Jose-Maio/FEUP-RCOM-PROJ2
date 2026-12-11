@@ -1,285 +1,288 @@
-#define _POSIX_C_SOURCE 200809L // Disponibiliza funções POSIX, como fdopen.
+#define _POSIX_C_SOURCE 200809L
 
-#include <arpa/inet.h>  // Endereços IPv4 e conversão de portas.
-#include <ctype.h>      // Verificação de caracteres hexadecimais.
-#include <errno.h>      // Códigos de erro, como EINTR.
-#include <netdb.h>      // Resolução de nomes com gethostbyname.
-#include <signal.h>     // Tratamento de sinais, como SIGPIPE.
-#include <stdio.h>      // Leitura, escrita e ficheiros.
-#include <stdlib.h>     // Conversão de números e saída do programa.
-#include <string.h>     // Operações sobre strings e memória.
-#include <sys/socket.h> // Criação e utilização de sockets.
-#include <sys/time.h>   // Estrutura usada nos timeouts.
-#include <unistd.h>     // Fecho de sockets com close.
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <netdb.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
-#define SIZE 1024 // Tamanho dos arrays de texto, em bytes.
+#define SIZE 1024
 
 /* Guarda as partes da URL necessárias para o download. */
 typedef struct {
-    char host[SIZE], user[SIZE], password[SIZE], path[SIZE]; // Servidor, credenciais e caminho.
-    char *filename; // Aponta para o nome do ficheiro dentro de path.
-    int port;      // Porta TCP da ligação de controlo.
+    char host[SIZE], user[SIZE], password[SIZE], path[SIZE];
+    char *filename;
+    int port;
 } Url;
 
-/* Verifica uma condição; se for falsa, mostra a fase e termina. */
+/* Termina com uma mensagem se uma etapa falhar. */
 static void check(int success, const char *phase)
 {
-    if (!success) { // Zero significa que a operação falhou.
-        fprintf(stderr, "Erro: %s.\n", phase); // Mostra a fase que falhou.
-        exit(EXIT_FAILURE); // Termina o programa com código de erro.
+    if (!success) {
+        fprintf(stderr, "Erro: %s.\n", phase);
+        exit(EXIT_FAILURE);
     }
 }
 
-/* Converte %XX no próprio texto: %20 passa a espaço. Devolve 0 ou -1. */
+/* Converte códigos da URL, como %20 para espaço. */
 static int decode(char *text)
 {
-    char *out = text; // Posição onde vamos escrever o próximo caráter.
-    while (*text) { // Continua até ao fim da string, marcado por '\0'.
-        unsigned char c = (unsigned char)*text++; // Lê um caráter e avança a entrada.
-        if (c == '%') { // Os dois caracteres seguintes representam um byte.
-            // Exige dois algarismos hexadecimais depois de '%'.
+    char *out = text; // Lê e reescreve o texto no mesmo array.
+    while (*text) {
+        unsigned char c = (unsigned char)*text++;
+        if (c == '%') {
+            // Depois de '%' têm de existir dois dígitos hexadecimais.
             if (!text[0] || !text[1] || !isxdigit((unsigned char)text[0]) ||
                 !isxdigit((unsigned char)text[1]))
-                return -1; // Codificação inválida ou incompleta.
-            char hex[] = {text[0], text[1], '\0'}; // Forma uma string com os dois dígitos.
-            c = (unsigned char)strtol(hex, NULL, 16); // Converte de hexadecimal para byte.
-            text += 2; // Salta os dois dígitos já usados.
+                return -1;
+            char hex[] = {text[0], text[1], '\0'};
+            c = (unsigned char)strtol(hex, NULL, 16);
+            text += 2; // Salta os dois dígitos já convertidos.
         }
-        if (c < 32 || c == 127) // Rejeita NUL e caracteres de controlo, como CR/LF.
-            return -1; // Impede inserir novas linhas nos comandos FTP.
-        *out++ = (char)c; // Escreve o caráter e avança a posição de saída.
+        // Impede caracteres de controlo, como CR/LF, nos comandos FTP.
+        if (c < 32 || c == 127)
+            return -1;
+        *out++ = (char)c;
     }
-    *out = '\0'; // Marca o novo fim da string.
-    return 0; // Conversão concluída.
+    *out = '\0';
+    return 0;
 }
 
-/* Separa a URL em campos. Credenciais e porta são opcionais. Devolve 0 ou -1. */
+/* Separa ftp://[user:password@]host[:port]/path. */
 static int parse_url(const char *text, Url *url)
 {
-    // Exige o prefixo FTP e um tamanho que caiba nos arrays.
     if (strncmp(text, "ftp://", 6) != 0 || strlen(text) >= SIZE)
-        return -1; // URL inválida ou demasiado longa.
-    char copy[SIZE]; // Cópia que podemos alterar sem mexer no argumento original.
-    strcpy(copy, text + 6); // Copia a URL sem "ftp://".
-    char *path = strchr(copy, '/'); // Procura o início do caminho remoto.
-    if (!path || !path[1]) // Exige a barra e um caminho depois dela.
-        return -1; // Falta o caminho do ficheiro.
-    strcpy(url->path, path); // Guarda o caminho, incluindo a barra inicial.
-    *path = '\0'; // Separa, na cópia, o servidor do caminho.
+        return -1;
+    char copy[SIZE];
+    strcpy(copy, text + 6); // Ignora o prefixo "ftp://".
+    char *path = strchr(copy, '/');
+    if (!path || !path[1])
+        return -1;
+    strcpy(url->path, path);
+    *path = '\0'; // Separa o servidor do caminho na cópia da URL.
 
-    strcpy(url->user, "anonymous"); // Utilizador por omissão.
-    strcpy(url->password, "anonymous@"); // Password por omissão para acesso anónimo.
-    char *host = copy; // Inicialmente, o servidor começa no início da cópia.
-    char *at = strrchr(copy, '@'); // Procura o separador entre credenciais e servidor.
-    if (at) { // Há credenciais explícitas na URL.
-        *at = '\0'; // Termina a parte "user:password".
-        char *password = strchr(copy, ':'); // Procura o separador da password.
-        if (!password) // Neste formato, as credenciais exigem ':'.
-            return -1; // Credenciais incompletas.
+    strcpy(url->user, "anonymous");
+    strcpy(url->password, "anonymous@");
+    char *host = copy;
+    char *at = strrchr(copy, '@');
+    if (at) {
+        *at = '\0';
+        char *password = strchr(copy, ':');
+        if (!password)
+            return -1;
         *password++ = '\0'; // Termina o utilizador e avança para a password.
-        strcpy(url->user, copy); // Guarda o utilizador indicado.
-        strcpy(url->password, password); // Guarda a password indicada.
-        host = at + 1; // O servidor começa depois de '@'.
+        strcpy(url->user, copy);
+        strcpy(url->password, password);
+        host = at + 1;
     }
 
-    url->port = 21; // Porta de controlo FTP por omissão.
-    char *port = strchr(host, ':'); // Procura uma porta opcional depois do servidor.
-    if (port) { // A URL contém "host:port".
-        *port++ = '\0'; // Termina o host e avança para o número da porta.
-        if (!*port || strspn(port, "0123456789") != strlen(port)) // Exige só dígitos.
-            return -1; // Porta vazia ou com caracteres inválidos.
-        char *end; // Recebe a posição onde a conversão do número terminou.
-        errno = 0; // Limpa erros anteriores antes de converter.
-        long value = strtol(port, &end, 10); // Converte o texto decimal em número.
-        if (errno || *end || value < 1 || value > 65535) // Verifica conversão e intervalo.
-            return -1; // A porta tem de estar entre 1 e 65535.
-        url->port = (int)value; // Guarda a porta escolhida.
+    url->port = 21; // Usa a porta FTP habitual, salvo se a URL indicar outra.
+    char *port = strchr(host, ':');
+    if (port) {
+        *port++ = '\0';
+        if (!*port || strspn(port, "0123456789") != strlen(port))
+            return -1;
+        char *end;
+        errno = 0;
+        long value = strtol(port, &end, 10);
+        if (errno || *end || value < 1 || value > 65535)
+            return -1;
+        url->port = (int)value;
     }
-    // Exige um host não vazio, com letras, números, pontos ou hífenes.
+
     if (!*host || strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != strlen(host))
-        return -1; // Nome de servidor inválido.
-    strcpy(url->host, host); // Guarda o nome ou IPv4 do servidor.
-    // Converte os códigos %XX e rejeita um utilizador vazio.
+        return -1;
+    strcpy(url->host, host);
+
+    // Converte códigos como %20 antes de usar estes campos.
     if (decode(url->user) < 0 || decode(url->password) < 0 ||
         decode(url->path) < 0 || !url->user[0])
-        return -1; // Um dos campos é inválido.
-    url->filename = strrchr(url->path, '/') + 1; // Aponta para o nome após a última barra.
-    // Rejeita nomes vazios, '.' e '..', além dos separadores indicados.
+        return -1;
+    url->filename = strrchr(url->path, '/') + 1; // Nome local: tudo após a última barra.
+
     if (!*url->filename || !strcmp(url->filename, ".") || !strcmp(url->filename, "..") ||
         strpbrk(url->filename, "\\:"))
-        return -1; // Nome inadequado para o ficheiro local.
-    return 0; // Todos os campos da URL ficaram preenchidos.
+        return -1;
+    return 0;
 }
 
-/* Liga por TCP a um IP e porta. Devolve o descritor do socket ou -1. */
+/* Abre uma ligação TCP para o IP e porta indicados. */
 static int connect_tcp(struct in_addr ip, int port)
 {
-    int connection = socket(AF_INET, SOCK_STREAM, 0); // Cria um socket IPv4 TCP.
-    if (connection < 0) // socket devolve -1 se falhar.
-        return -1; // Não foi possível criar o socket.
-    struct sockaddr_in address = {0}; // Prepara o endereço, começando tudo a zero.
-    address.sin_family = AF_INET; // Define a família IPv4.
-    address.sin_addr = ip; // Define o IP de destino.
-    address.sin_port = htons((unsigned short)port); // Converte a porta para ordem de rede.
-    struct timeval timeout = {30, 0}; // Limite de espera: 30 segundos, 0 microssegundos.
-    // Configura os timeouts de receção/envio e estabelece a ligação TCP.
-    if (setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 || // Receção.
-        setsockopt(connection, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0 || // Envio.
-        connect(connection, (struct sockaddr *)&address, sizeof(address)) < 0) { // Destino.
-        close(connection); // Liberta o socket se alguma operação falhar.
-        return -1; // Indica que não há ligação utilizável.
+    int connection = socket(AF_INET, SOCK_STREAM, 0);
+    if (connection < 0)
+        return -1;
+    struct sockaddr_in address = {0};
+    address.sin_family = AF_INET;
+    address.sin_addr = ip;
+    address.sin_port = htons((unsigned short)port); // A rede usa ordem de bytes big endian.
+    struct timeval timeout = {30, 0}; // Timeout de envio e receção: 30 segundos.
+
+    if (setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+        setsockopt(connection, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0 ||
+        connect(connection, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        close(connection);
+        return -1;
     }
-    return connection; // O descritor identifica a ligação aberta.
+    return connection;
 }
 
-/* Lê uma resposta FTP completa e devolve o código, ou -1 se falhar. */
+/* Lê respostas FTP, incluindo várias linhas: 220-... até 220 ... */
 static int read_reply(FILE *control, char *reply)
 {
-    // Lê uma linha; exige '\n' para confirmar que a linha veio completa.
+    // Uma linha FTP pode chegar dividida por vários segmentos TCP.
     if (!fgets(reply, SIZE, control) || !strchr(reply, '\n'))
-        return -1; // Leitura falhada ou linha demasiado longa.
-    printf("< %s", reply); // Mostra a resposta recebida do servidor.
-    int code = atoi(reply); // Converte os algarismos iniciais no código FTP.
-    if (code < 100 || code > 599 || strlen(reply) < 4) // Verifica código e tamanho.
-        return -1; // A resposta não tem o formato esperado.
-    if (reply[3] != '-') // Sem hífen após o código, a resposta tem uma só linha.
-        return reply[3] == ' ' || reply[3] == '\r' ? code : -1; // Valida o separador.
+        return -1;
+    printf("< %s", reply);
+    int code = atoi(reply);
+    if (code < 100 || code > 599 || strlen(reply) < 4)
+        return -1;
+    if (reply[3] != '-') // O hífen após o código anuncia várias linhas.
+        return reply[3] == ' ' || reply[3] == '\r' ? code : -1;
 
-    char prefix[4]; // Espaço para os três algarismos e o terminador da string.
-    memcpy(prefix, reply, 3); // Guarda o código inicial, por exemplo "220".
-    prefix[3] = '\0'; // Termina a string do código.
-    do { // Uma resposta iniciada por "220-" pode ter várias linhas.
-        if (!fgets(reply, SIZE, control) || !strchr(reply, '\n')) // Lê a linha seguinte.
-            return -1; // Falta uma linha completa da resposta.
-        printf("< %s", reply); // Mostra também as linhas intermédias.
-    // Continua até encontrar o mesmo código seguido de espaço ou CR.
+    char prefix[4];
+    memcpy(prefix, reply, 3); // Guarda o código que deve aparecer na última linha.
+    prefix[3] = '\0';
+    do {
+        if (!fgets(reply, SIZE, control) || !strchr(reply, '\n'))
+            return -1;
+        printf("< %s", reply);
+    // Só termina quando reaparecer o código inicial com espaço ou CR.
     } while (strncmp(reply, prefix, 3) || (reply[3] != ' ' && reply[3] != '\r'));
-    return code; // A resposta completa mantém o código da primeira linha.
+    return code;
 }
 
-/* Envia um comando com argumento opcional e lê a resposta. Devolve código ou -1. */
+/* Envia um comando FTP e devolve o código da resposta. */
 static int command(FILE *control, const char *name, const char *argument, char *reply)
 {
-    char text[SIZE + 16]; // Guarda o comando, o argumento e os terminadores.
-    // Forma "COMANDO argumento\r\n"; FTP exige o fim de linha CRLF.
+    char text[SIZE + 16];
+    // Junta comando e argumento opcional, terminando com CRLF.
     int length = snprintf(text, sizeof(text), "%s%s%s\r\n",
-                          name, argument ? " " : "", argument ? argument : ""); // Espaço só se houver argumento.
-    printf("> %s\n", name); // Mostra apenas o comando; não expõe a password.
-    for (int sent = 0; sent < length;) { // Repete até enviar todos os bytes.
-        // fileno obtém o socket; text + sent aponta para os bytes ainda por enviar.
+                          name, argument ? " " : "", argument ? argument : "");
+    printf("> %s\n", name);
+    // send pode aceitar apenas parte dos bytes.
+    for (int sent = 0; sent < length;) {
         int n = (int)send(fileno(control), text + sent, (size_t)(length - sent), 0);
-        if (n < 0 && errno == EINTR) // Um sinal interrompeu o envio.
-            continue; // Volta a tentar enviar os mesmos bytes.
-        if (n <= 0) // Não foi possível continuar o envio.
-            return -1; // Indica erro ao chamador.
-        sent += n; // Soma os bytes aceites nesta chamada; send pode enviar só uma parte.
+        if (n < 0 && errno == EINTR) // Um sinal interrompeu o envio; podemos repetir.
+            continue;
+        if (n <= 0)
+            return -1;
+        sent += n;
     }
-    return read_reply(control, reply); // Aguarda e devolve a resposta ao comando.
+    return read_reply(control, reply);
 }
 
-/* Autentica o utilizador. Devolve 1 em caso de sucesso e 0 em caso de falha. */
+/* Autentica com USER e, se necessário, PASS. */
 static int login(FILE *control, const Url *url)
 {
-    char reply[SIZE]; // Guarda o texto das respostas de autenticação.
-    int code = command(control, "USER", url->user, reply); // Envia o utilizador.
-    if (code == 331) // 331 significa que o servidor pede a password.
-        code = command(control, "PASS", url->password, reply); // Envia a password.
-    return code == 230; // 230 confirma o login; USER também pode recebê-lo diretamente.
+    char reply[SIZE];
+    int code = command(control, "USER", url->user, reply);
+    if (code == 331)
+        code = command(control, "PASS", url->password, reply);
+    return code == 230;
 }
 
-/* Ativa PASV e abre a ligação de dados. Devolve o socket ou -1. */
+/* Obtém a porta PASV e abre a ligação de dados. */
 static int open_data(FILE *control, struct in_addr ip)
 {
-    char reply[SIZE], end; // Guarda a resposta e o caráter após o último número.
-    unsigned int h1, h2, h3, h4, p1, p2; // Quatro números do IP e dois da porta.
-    if (command(control, "PASV", NULL, reply) != 227) // Pede modo passivo; espera 227.
-        return -1; // O servidor não confirmou o modo passivo.
-    char *tuple = strchr(reply, '('); // Procura o início de "(h1,h2,h3,h4,p1,p2)".
-    // Extrai seis números e ')'; verifica que cada número cabe num byte.
+    char reply[SIZE], end;
+    unsigned int h1, h2, h3, h4, p1, p2;
+    if (command(control, "PASV", NULL, reply) != 227)
+        return -1;
+    char *tuple = strchr(reply, '(');
+    // Lê os seis números de PASV e o ')' final; cada número deve caber num byte.
     if (!tuple || sscanf(tuple, "(%u,%u,%u,%u,%u,%u%c",
-                         &h1, &h2, &h3, &h4, &p1, &p2, &end) != 7 || // Exige sete valores lidos.
-        end != ')' || h1 > 255 || h2 > 255 || h3 > 255 || h4 > 255 || // Valida o IP e o fecho.
-        p1 > 255 || p2 > 255 || p1 * 256 + p2 == 0) // Valida os bytes e rejeita a porta zero.
-        return -1; // Resposta PASV inválida.
-    // Mantém o IP do controlo, evitando IPs privados anunciados atrás de NAT.
-    return connect_tcp(ip, (int)(p1 * 256 + p2)); // Calcula a porta e liga-se para receber dados.
+                         &h1, &h2, &h3, &h4, &p1, &p2, &end) != 7 ||
+        end != ')' || h1 > 255 || h2 > 255 || h3 > 255 || h4 > 255 ||
+        p1 > 255 || p2 > 255 || p1 * 256 + p2 == 0)
+        return -1;
+
+    // Usa o IP do controlo para evitar IPs privados anunciados atrás de NAT.
+    return connect_tcp(ip, (int)(p1 * 256 + p2)); // Os dois últimos números formam a porta.
 }
 
-/* Descarrega para a pasta atual. Devolve 1 se correr bem; remove o ficheiro se falhar. */
+/* Recebe o ficheiro e verifica a confirmação final do servidor. */
 static int download_file(FILE *control, int data, const Url *url)
 {
-    FILE *file = fopen(url->filename, "wbx"); // Escrita binária; 'x' impede substituir um ficheiro.
-    if (!file) { // A criação do ficheiro falhou.
-        perror(url->filename); // Mostra o erro do sistema associado ao ficheiro.
-        return 0; // Não houve download bem-sucedido.
+    FILE *file = fopen(url->filename, "wbx"); // Não substitui ficheiros existentes.
+    if (!file) {
+        perror(url->filename);
+        return 0;
     }
-    char reply[SIZE], buffer[65536]; // Texto de controlo e bloco de dados de 64 KiB.
-    const char *error = "pedido RETR"; // Fase a indicar se o pedido falhar.
-    int code = command(control, "RETR", url->path, reply); // Pede o ficheiro remoto.
-    if (code != 125 && code != 150) // Ambos os códigos indicam que a transferência pode começar.
-        goto finish; // Salta para o fecho e tratamento do ficheiro incompleto.
+    char reply[SIZE], buffer[65536];
+    const char *error = "pedido RETR";
+    int code = command(control, "RETR", url->path, reply);
+    if (code != 125 && code != 150) // Respostas preliminares: o servidor vai enviar dados.
+        goto finish;
 
-    error = "transferencia de dados"; // Atualiza a fase em que estamos.
-    int n; // Número de bytes recebidos em cada chamada.
-    while ((n = (int)recv(data, buffer, sizeof(buffer), 0)) > 0) { // Recebe um bloco de cada vez.
-        if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n) // Guarda exatamente os bytes recebidos.
-            goto finish; // A escrita falhou ou ficou incompleta.
+    error = "transferencia de dados";
+    int n;
+    // Guarda por blocos, sem carregar o ficheiro inteiro na memória.
+    while ((n = (int)recv(data, buffer, sizeof(buffer), 0)) > 0) {
+        if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n)
+            goto finish;
     }
-    if (n < 0) // recv negativo indica erro; zero indica fim do fluxo de dados.
-        goto finish; // Não considera o ficheiro completo.
-    error = "confirmacao da transferencia"; // Falta confirmar o sucesso pelo controlo.
-    code = read_reply(control, reply); // Lê a resposta final na ligação de controlo.
-    if (code == 226 || code == 250) // Códigos finais de sucesso aceites.
-        error = NULL; // NULL passa a significar que não foi detetado erro.
+    if (n < 0) // Negativo indica erro; zero indica fim do fluxo de dados.
+        goto finish;
+    error = "confirmacao da transferencia";
+    code = read_reply(control, reply); // O sucesso final chega pela ligação de controlo.
+    if (code == 226 || code == 250)
+        error = NULL;
 
-finish: // Ponto comum de saída, também usado em caso de falha.
-    if (fclose(file) != 0) // Fecha o ficheiro e verifica a escrita dos dados pendentes.
-        error = "gravacao do ficheiro"; // O erro pode aparecer apenas ao fechar.
-    if (error) { // Se ainda há uma fase de erro, o download falhou.
-        fprintf(stderr, "Erro: %s.\n", error); // Indica onde ocorreu a falha.
-        remove(url->filename); // Tenta apagar o ficheiro incompleto que criámos.
+finish: // Tanto o sucesso como as falhas passam por este fecho.
+    if (fclose(file) != 0)
+        error = "gravacao do ficheiro";
+    if (error) {
+        fprintf(stderr, "Erro: %s.\n", error);
+        remove(url->filename); // Remove o ficheiro incompleto criado nesta tentativa.
     }
-    return error == NULL; // Devolve 1 sem erro, ou 0 com erro.
+    return error == NULL;
 }
 
-/* Ponto de entrada: coordena a URL, o login, o download e o fecho das ligações. */
+/* Coordena as etapas do download. */
 int main(int argc, char **argv)
 {
-    Url url; // Guarda os dados extraídos da URL.
-    // argc conta também o nome do programa: esperamos o programa e uma URL.
+    Url url;
+
     check(argc == 2 && parse_url(argv[1], &url) == 0,
-          "Uso: ./download ftp://[user:password@]host[:port]/path"); // Mostra o formato se falhar.
-    signal(SIGPIPE, SIG_IGN); // Evita terminar por sinal ao enviar para uma ligação fechada.
+          "Uso: ./download ftp://[user:password@]host[:port]/path");
+    signal(SIGPIPE, SIG_IGN); // Evita terminar por sinal se a ligação for fechada.
 
     /* 1. Resolver o nome e ligar ao servidor. */
-    struct hostent *host = gethostbyname(url.host); // Obtém os IPs associados ao nome do servidor.
-    check(host != NULL, "resolucao DNS"); // Confirma que a resolução teve sucesso.
-    struct in_addr ip; // Guarda o IPv4 escolhido.
-    memcpy(&ip, host->h_addr_list[0], sizeof(ip)); // Copia o primeiro IP devolvido.
-    int connection = connect_tcp(ip, url.port); // Abre a ligação TCP de controlo.
-    check(connection >= 0, "ligacao de controlo"); // Confirma que o socket ficou ligado.
-    FILE *control = fdopen(connection, "r"); // Permite ler linhas do socket com fgets.
-    check(control != NULL, "abertura do controlo"); // Confirma a criação do stream de leitura.
+    struct hostent *host = gethostbyname(url.host);
+    check(host != NULL, "resolucao DNS");
+    struct in_addr ip;
+    memcpy(&ip, host->h_addr_list[0], sizeof(ip));
+    int connection = connect_tcp(ip, url.port);
+    check(connection >= 0, "ligacao de controlo");
+    FILE *control = fdopen(connection, "r");
+    check(control != NULL, "abertura do controlo");
 
     /* 2. Receber a saudacao e autenticar. */
-    char reply[SIZE]; // Guarda as respostas de controlo.
-    int code = read_reply(control, reply); // Lê a saudação inicial do servidor.
-    if (code == 120) // 120 indica que o serviço ainda vai ficar pronto.
-        code = read_reply(control, reply); // Aguarda a saudação seguinte.
-    check(code == 220, "saudacao do servidor"); // 220 indica que o serviço está pronto.
-    check(login(control, &url), "autenticacao"); // Autentica com USER e, se necessário, PASS.
+    char reply[SIZE];
+    int code = read_reply(control, reply);
+    if (code == 120)
+        code = read_reply(control, reply);
+    check(code == 220, "saudacao do servidor");
+    check(login(control, &url), "autenticacao");
 
     /* 3. Selecionar modo binario e abrir a ligacao de dados. */
-    check(command(control, "TYPE", "I", reply) == 200, "modo binario"); // Preserva os bytes do ficheiro.
-    int data = open_data(control, ip); // Pede PASV e abre o segundo socket, para os dados.
-    check(data >= 0, "modo passivo / ligacao de dados"); // Verifica essa ligação.
+    check(command(control, "TYPE", "I", reply) == 200, "modo binario");
+    int data = open_data(control, ip);
+    check(data >= 0, "modo passivo / ligacao de dados");
 
     /* 4. Descarregar e terminar. */
-    check(download_file(control, data, &url), "download do ficheiro"); // Recebe e guarda o ficheiro.
-    close(data); // Liberta o socket de dados.
-    if (command(control, "QUIT", NULL, reply) != 221) // Pede o fim da sessão; espera 221.
-        fprintf(stderr, "Aviso: o servidor nao confirmou QUIT.\n"); // O download já terminou.
-    fclose(control); // Fecha o stream e o socket de controlo que lhe está associado.
-    printf("Download concluido: %s\n", url.filename); // Informa qual foi o ficheiro guardado.
-    return EXIT_SUCCESS; // Termina com código de sucesso (zero).
+    check(download_file(control, data, &url), "download do ficheiro");
+    close(data);
+    if (command(control, "QUIT", NULL, reply) != 221)
+        fprintf(stderr, "Aviso: o servidor nao confirmou QUIT.\n");
+    fclose(control);
+    printf("Download concluido: %s\n", url.filename);
+    return EXIT_SUCCESS;
 }
